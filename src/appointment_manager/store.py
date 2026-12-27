@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -24,7 +26,7 @@ CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE flows (
   scope TEXT PRIMARY KEY, owner INTEGER NOT NULL UNIQUE, chat INTEGER NOT NULL,
   message INTEGER, stage TEXT NOT NULL CHECK(stage IN ('service','employee','date','time','confirm')),
-  service TEXT, employee TEXT, day TEXT, slot INTEGER, expires INTEGER NOT NULL
+  service TEXT, employee TEXT, day TEXT, slot INTEGER, expires INTEGER NOT NULL, config_fingerprint TEXT NOT NULL
 );
 CREATE INDEX flow_expiry ON flows(expires);
 CREATE TABLE appointments (
@@ -51,6 +53,15 @@ CREATE TABLE reviews (
 CREATE INDEX review_status ON reviews(status,created_utc);
 """
 
+OUTBOX_SCHEMA = """
+CREATE TABLE cancellation_outbox (
+  appointment_id INTEGER PRIMARY KEY REFERENCES appointments(id),
+  next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  lease_token TEXT, lease_until INTEGER, delivered_utc INTEGER
+);
+CREATE INDEX cancellation_due ON cancellation_outbox(delivered_utc,next_attempt,lease_until);
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class Flow:
@@ -64,12 +75,22 @@ class Flow:
     day: str | None
     slot: int | None
     expires: int
+    config_fingerprint: str
 
 
 class Store:
-    def __init__(self, path: Path, settings: Settings):
+    def __init__(self, path: Path, settings: Settings, *, clock=None):
         self.path = path.absolute()
         self.settings = settings
+        self.clock = clock
+        source = settings.model_dump(mode="json", include={"venue", "employees", "services"})
+        self.config_fingerprint = hashlib.sha256(
+            json.dumps(source, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        ).hexdigest()
+
+    def _now(self, proposed):
+        # Read current time after BEGIN IMMEDIATE; injectable for deterministic tests.
+        return max(proposed, self.clock()) if self.clock else proposed
 
     def initialize(self):
         parent = self.path.parent
@@ -93,10 +114,10 @@ class Store:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
             if version == 0 and not tables:
-                conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1;")
+                conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + OUTBOX_SCHEMA + "\nPRAGMA user_version=2;")
                 conn.execute("INSERT INTO metadata VALUES('timezone',?)", (self.settings.venue.timezone,))
                 conn.commit()
-            elif version != 1:
+            elif version not in (1, 2):
                 raise DomainError("legacy_or_unknown_database_use_new_path")
             try:
                 row = conn.execute("SELECT value FROM metadata WHERE key='timezone'").fetchone()
@@ -104,6 +125,14 @@ class Store:
                 raise DomainError("legacy_or_unknown_database_use_new_path") from exc
             if row is None or row[0] != self.settings.venue.timezone:
                 raise DomainError("database_timezone_mismatch")
+            if version == 1:
+                # A v1 flow cannot prove what configuration was displayed; invalidate it.
+                # Preserve all appointments and reviews, with transactional schema upgrade.
+                conn.executescript(
+                    "BEGIN IMMEDIATE;\n"
+                    "ALTER TABLE flows ADD COLUMN config_fingerprint TEXT NOT NULL DEFAULT '';\n"
+                    "DELETE FROM flows;\n" + OUTBOX_SCHEMA + "\nPRAGMA user_version=2;\nCOMMIT;"
+                )
             conn.execute("PRAGMA journal_mode=WAL")
 
     @contextlib.contextmanager
@@ -135,17 +164,21 @@ class Store:
         if type(owner) is not int or owner <= 0 or owner != chat:
             raise DomainError("private_chat_required")
         scope = secrets.token_urlsafe(12)
-        expires = now + self.settings.venue.flow_ttl_minutes * 60
         with self.write() as conn:
+            now = self._now(now)
+            expires = now + self.settings.venue.flow_ttl_minutes * 60
             conn.execute("DELETE FROM flows WHERE expires<=? OR owner=?", (now, owner))
             conn.execute(
-                "INSERT INTO flows(scope,owner,chat,stage,expires) VALUES(?,?,?,'service',?)",
-                (scope, owner, chat, expires),
+                "INSERT INTO flows(scope,owner,chat,stage,expires,config_fingerprint) VALUES(?,?,?,'service',?,?)",
+                (scope, owner, chat, expires, self.config_fingerprint),
             )
-        return Flow(scope, owner, chat, None, "service", None, None, None, None, expires)
+        return Flow(
+            scope, owner, chat, None, "service", None, None, None, None, expires, self.config_fingerprint
+        )
 
     def bind_message(self, flow: Flow, message: int, now: int):
         with self.write() as conn:
+            now = self._now(now)
             cur = conn.execute(
                 "UPDATE flows SET message=? WHERE scope=? AND owner=? AND chat=? AND message IS NULL AND expires>?",
                 (message, flow.scope, flow.owner, flow.chat, now),
@@ -153,11 +186,10 @@ class Store:
             if cur.rowcount != 1:
                 raise DomainError("stale_flow")
 
-    @staticmethod
-    def _flow(conn, scope, owner, chat, message, now):
+    def _flow(self, conn, scope, owner, chat, message, now):
         row = conn.execute(
-            "SELECT * FROM flows WHERE scope=? AND owner=? AND chat=? AND message=? AND expires>?",
-            (scope, owner, chat, message, now),
+            "SELECT * FROM flows WHERE scope=? AND owner=? AND chat=? AND message=? AND expires>? AND config_fingerprint=?",
+            (scope, owner, chat, message, self._now(now), self.config_fingerprint),
         ).fetchone()
         if row is None:
             raise DomainError("stale_flow")
@@ -169,6 +201,7 @@ class Store:
 
     def abandon(self, flow: Flow, now: int):
         with self.write() as conn:
+            now = self._now(now)
             self._flow(conn, flow.scope, flow.owner, flow.chat, flow.message, now)
             conn.execute("DELETE FROM flows WHERE scope=? AND owner=?", (flow.scope, flow.owner))
 
@@ -205,6 +238,7 @@ class Store:
             values["slot"] = slot
         new_scope = secrets.token_urlsafe(12)
         with self.write() as conn:
+            now = self._now(now)
             self._flow(conn, previous.scope, previous.owner, previous.chat, previous.message, now)
             if stage == "time" or stage == "confirm":
                 selected = date.fromisoformat(values["day"])
@@ -240,6 +274,7 @@ class Store:
             values["day"],
             values["slot"],
             previous.expires,
+            previous.config_fingerprint,
         )
 
     def _available(self, conn, employee_id, service_id, client, first, last, now):
@@ -303,6 +338,7 @@ class Store:
     def confirm(self, scope, owner, chat, message, now):
         """Re-read session and all availability inside BEGIN IMMEDIATE; idempotent retry."""
         with self.write() as conn:
+            now = self._now(now)
             existing = conn.execute(
                 "SELECT * FROM appointments WHERE request_scope=? AND client_id=? AND request_chat=? AND request_message=?",
                 (scope, owner, chat, message),
@@ -369,6 +405,7 @@ class Store:
 
     def cancel(self, actor, appointment, now):
         with self.write() as conn:
+            now = self._now(now)
             row = conn.execute("SELECT * FROM appointments WHERE id=?", (appointment,)).fetchone()
             if row is None or not (
                 row["client_id"] == actor or self.settings.manages(actor, row["employee_id"])
@@ -384,10 +421,16 @@ class Store:
             conn.execute(
                 "UPDATE appointments SET status='cancelled',updated_utc=? WHERE id=?", (now, appointment)
             )
+            if row["client_id"] != actor:
+                conn.execute(
+                    "INSERT INTO cancellation_outbox(appointment_id,next_attempt) VALUES(?,?)",
+                    (appointment, now),
+                )
             return {**dict(row), "status": "cancelled"}
 
     def complete(self, actor, appointment, now):
         with self.write() as conn:
+            now = self._now(now)
             row = conn.execute("SELECT * FROM appointments WHERE id=?", (appointment,)).fetchone()
             if row is None or not self.settings.manages(actor, row["employee_id"]):
                 raise DomainError("not_authorized_or_missing")
@@ -399,6 +442,7 @@ class Store:
 
     def no_show(self, actor, appointment, now):
         with self.write() as conn:
+            now = self._now(now)
             row = conn.execute("SELECT * FROM appointments WHERE id=?", (appointment,)).fetchone()
             if row is None or not self.settings.manages(actor, row["employee_id"]):
                 raise DomainError("not_authorized_or_missing")
@@ -411,9 +455,10 @@ class Store:
     def set_day_off(self, actor, employee, day, closed, now):
         if employee not in self.settings.employees or not self.settings.manages(actor, employee):
             raise DomainError("not_authorized")
-        if not date_in_horizon(day, now, self.settings.venue):
-            raise DomainError("invalid_date")
         with self.write() as conn:
+            now = self._now(now)
+            if not date_in_horizon(day, now, self.settings.venue):
+                raise DomainError("invalid_date")
             if closed:
                 if conn.execute(
                     "SELECT 1 FROM appointments WHERE employee_id=? AND local_date=? AND status='booked' LIMIT 1",
@@ -434,6 +479,7 @@ class Store:
         except ValueError as exc:
             raise DomainError("invalid_review") from exc
         with self.write() as conn:
+            now = self._now(now)
             row = conn.execute(
                 "SELECT client_id,status FROM appointments WHERE id=?", (appointment,)
             ).fetchone()
@@ -460,6 +506,7 @@ class Store:
         if not self.settings.is_admin(actor):
             raise DomainError("not_authorized")
         with self.write() as conn:
+            now = self._now(now)
             result = conn.execute(
                 "UPDATE reviews SET status=?,updated_utc=? WHERE id=? AND status='pending'",
                 ("approved" if approved else "rejected", now, review),
@@ -476,3 +523,42 @@ class Store:
                 (employee, employee),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def claim_cancellation(self, now):
+        """Lease one due notice. Unconfirmed sends are retried after expiry."""
+        with self.write() as conn:
+            now = self._now(now)
+            row = conn.execute(
+                """SELECT o.appointment_id,o.attempts,a.client_id,a.start_utc,a.timezone
+                   FROM cancellation_outbox o JOIN appointments a ON a.id=o.appointment_id
+                   WHERE o.delivered_utc IS NULL AND o.next_attempt<=?
+                   AND (o.lease_until IS NULL OR o.lease_until<=?)
+                   ORDER BY o.next_attempt,o.appointment_id LIMIT 1""",
+                (now, now),
+            ).fetchone()
+            if row is None:
+                return None
+            token = secrets.token_urlsafe(16)
+            conn.execute(
+                "UPDATE cancellation_outbox SET lease_token=?,lease_until=?,attempts=attempts+1 WHERE appointment_id=?",
+                (token, now + 90, row["appointment_id"]),
+            )
+            return {**dict(row), "lease_token": token, "attempts": row["attempts"] + 1}
+
+    def finish_cancellation(self, appointment, token, now, *, retry_after=None):
+        """Fence acknowledgements from expired/replaced leases."""
+        with self.write() as conn:
+            now = self._now(now)
+            if retry_after is None:
+                query = (
+                    "UPDATE cancellation_outbox SET delivered_utc=?,lease_token=NULL,lease_until=NULL "
+                    "WHERE appointment_id=? AND lease_token=? AND delivered_utc IS NULL"
+                )
+                stamp = now
+            else:
+                query = (
+                    "UPDATE cancellation_outbox SET next_attempt=?,lease_token=NULL,lease_until=NULL "
+                    "WHERE appointment_id=? AND lease_token=? AND delivered_utc IS NULL"
+                )
+                stamp = now + max(1, retry_after)
+            return conn.execute(query, (stamp, appointment, token)).rowcount == 1

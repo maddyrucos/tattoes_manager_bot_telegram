@@ -11,17 +11,40 @@ from aiogram import Bot
 
 from .bot import create_dispatcher
 from .config import ConfigError, load_settings, read_token
+from .outbox import CancellationWorker
+from .scheduling import utc_now
 from .store import DomainError, Store
 
 
 async def run_bot(settings, store):
     bot = Bot(read_token(settings.bot.token_file))
     dispatcher = create_dispatcher(settings, store)
-    try:
-        await dispatcher.start_polling(
-            bot, allowed_updates=dispatcher.resolve_used_update_types(), tasks_concurrency_limit=16
+    polling = asyncio.create_task(
+        dispatcher.start_polling(
+            bot,
+            allowed_updates=dispatcher.resolve_used_update_types(),
+            tasks_concurrency_limit=16,
+            close_bot_session=False,
+            tasks_shutdown_timeout=30,
         )
+    )
+    worker = asyncio.create_task(CancellationWorker(settings, store).run(bot))
+    try:
+        done, _ = await asyncio.wait((polling, worker), return_when=asyncio.FIRST_COMPLETED)
+        if worker in done:
+            # Do not silently keep accepting bookings if mandatory delivery dies.
+            if not polling.done():
+                await dispatcher.stop_polling()
+            await polling
+            worker.result()
+            raise RuntimeError("Cancellation worker stopped unexpectedly")
+        await polling
     finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        if not polling.done():
+            polling.cancel()
+            await asyncio.gather(polling, return_exceptions=True)
         await bot.session.close()
 
 
@@ -44,7 +67,7 @@ def main(argv=None):
             return 0
         if args.command == "run":
             read_token(settings.bot.token_file)
-        store = Store(settings.database.path, settings)
+        store = Store(settings.database.path, settings, clock=utc_now)
         store.initialize()
         if args.command == "init-db":
             print("Private database initialized; no polling started.")

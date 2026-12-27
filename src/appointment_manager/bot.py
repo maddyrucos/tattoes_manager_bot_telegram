@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
-from aiogram import Dispatcher, F, Router
+from aiogram import BaseMiddleware, Dispatcher, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
@@ -330,13 +330,14 @@ class AppointmentBot:
             ),
         )
 
-    async def notify(self, bot, row, action):
+    async def notify(self, bot, row, action, *, actor=None):
         employee = self.settings.employees.get(row["employee_id"])
         if (
             not self.settings.venue.notify_staff
             or employee is None
             or employee.telegram_user_id is None
             or employee.telegram_user_id == row["client_id"]
+            or employee.telegram_user_id == actor
         ):
             return
         text = f"{action}\n{appointment_line(row)}"
@@ -353,7 +354,12 @@ class AppointmentBot:
             return
         lines = []
         buttons = []
-        labels = {"booked": self.tr("Записано", "Booked"), "completed": self.tr("Завершено", "Completed")}
+        labels = {
+            "booked": self.tr("Записано", "Booked"),
+            "completed": self.tr("Завершено", "Completed"),
+            "cancelled": self.tr("Отменено", "Cancelled"),
+            "no_show": self.tr("Неявка", "No-show"),
+        }
         for row in rows:
             lines.append(appointment_line(row) + "\n" + labels[row["status"]])
             if (
@@ -570,7 +576,9 @@ class AppointmentBot:
             await msg.answer(
                 self.tr("Запись отменена. Для новой записи: /book", "Appointment cancelled. To rebook: /book")
             )
-            await self.notify(query.bot, row, self.tr("Запись отменена", "Appointment cancelled"))
+            await self.notify(
+                query.bot, row, self.tr("Запись отменена", "Appointment cancelled"), actor=actor
+            )
         elif cb.action is ManageAction.COMPLETE:
             await self.db(self.store.complete, actor, cb.record_id, now)
             await msg.answer(self.tr("Запись завершена.", "Appointment completed."))
@@ -593,6 +601,9 @@ class AppointmentBot:
 
     def router(self):
         router = Router(name="appointment-manager")
+        sequencer = OwnerSequencer()
+        router.message.outer_middleware(sequencer)
+        router.callback_query.outer_middleware(sequencer)
 
         @router.callback_query(MenuCallback.filter())
         async def menu_handler(query: CallbackQuery, callback_data: MenuCallback):
@@ -759,7 +770,9 @@ class AppointmentBot:
                 if command.command == "cancel":
                     row = await self.db(self.store.cancel, actor, record, now)
                     await message.answer(self.tr("Запись отменена. /book", "Appointment cancelled. /book"))
-                    await self.notify(message.bot, row, self.tr("Запись отменена", "Appointment cancelled"))
+                    await self.notify(
+                        message.bot, row, self.tr("Запись отменена", "Appointment cancelled"), actor=actor
+                    )
                 elif command.command == "complete":
                     await self.db(self.store.complete, actor, record, now)
                     await message.answer(self.tr("Запись завершена.", "Appointment completed."))
@@ -775,6 +788,20 @@ class AppointmentBot:
                 await self.safe_error(message, exc)
 
         return router
+
+
+class OwnerSequencer(BaseMiddleware):
+    """Bounded lock stripes: one owner cannot overwrite its newer keyboard."""
+
+    def __init__(self):
+        # Locks are bounded rather than retaining arbitrary Telegram user IDs.
+        self.locks = [asyncio.Lock() for _ in range(128)]
+
+    async def __call__(self, handler, event, data):
+        if not (private_message(event) or isinstance(event, CallbackQuery) and private_callback(event)):
+            return await handler(event, data)
+        async with self.locks[event.from_user.id % len(self.locks)]:
+            return await handler(event, data)
 
 
 def create_dispatcher(settings, store, *, clock=utc_now):

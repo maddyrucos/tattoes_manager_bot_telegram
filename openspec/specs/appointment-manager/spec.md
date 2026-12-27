@@ -81,3 +81,28 @@ Queries and configs bounded, no raw PII/error payload logs or plaintext bulk use
 export. Legacy files remain in version history; provide offline audit and manual
 migration instructions, no live database in-place migration or implicit outreach.
 CI SHALL execute safe tests and lint/package check without real Telegram credentials.
+
+
+## Requirement: Review blocker regressions
+
+Client history SHALL render every appointment lifecycle status, including
+cancelled/no-show. All private-chat commands and callbacks for one owner SHALL
+be sequenced through the completion of their keyboard/network edits, so a
+delayed navigation cannot overwrite a newer stage. Booking flows SHALL store a
+canonical configuration fingerprint (venue/services/staff), validated during
+each state transition and final confirmation; outdated configuration cannot
+silently change the appointment consent. CLI runtime SHALL refresh current time
+after acquiring a SQLite write lock before checking expirations/notice cutoffs.
+
+Staff/admin cancellation of someone else's appointment SHALL atomically enqueue
+exactly one minimal client notice, regardless of optional staff-notify setting.
+A polling worker SHALL claim due notices with expiring fenced leases, send them
+with bounded timeouts and retry Telegram errors/backoff across process restarts.
+Acknowledged notices SHALL NOT be re-sent; a crash before ACK MAY cause an
+at-least-once duplicate, never a duplicate appointment or outbox row. Client
+notices SHALL contain only appointment number, date/time and timezone; no client
+name, service or employee details. Unexpected worker exit SHALL stop polling so
+a supervisor can restart it. New SQLite schema v2 SHALL migrate recognized
+v1 data transactionally, preserve confirmed appointments/reviews and discard
+old unverifiable booking menus (backup before upgrade). Legacy aiogram 2
+databases remain unsupported by this automatic schema upgrade.

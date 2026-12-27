@@ -220,8 +220,25 @@ callback не создаёт запись. Допустимо несколько
 Уведомления сотруднику отправляются best-effort только если `notify_staff=true`
 и назначен его проверенный ID (без номера телефона, имени или ID клиента),
 после успешного бронирования/отмены. Они не откатывают запись при ошибке Telegram;
-дежурный всегда может проверить `/work`. Долговечный outbox, напоминания,
-платежи, публичный web/API, multi-tenant и авто-перенос пока не входят в MVP.
+дежурный всегда может проверить `/work`. При отмене сотрудником/администратором в той же транзакции создаётся
+долговечное уведомление клиенту (номер записи, дата/время и зона, без имён,
+телефонов или содержания услуги). При запуске polling отдельный worker
+доставляет и повторяет недоставленные уведомления с backoff до часа; задержки
+Telegram соблюдаются. Если Telegram заблокирован клиентом, доставка невозможна
+до восстановления доступа. Сбой между отправкой и записью ACK может дать
+повтор сообщения (at-least-once); уникальная запись outbox и номер записи
+позволяют распознать повтор. Отключение `notify_staff` не отключает клиентское
+уведомление. Смерть worker останавливает polling для перезапуска supervisor.
+Напоминания, платежи, публичный web/API, multi-tenant и авто-перенос пока не входят в MVP.
+
+Старое меню бронирования не переиспользуется после изменения конфигурации
+(проверяется fingerprint; необходимо начать /book заново). Для SQLite новой
+версии 1 → 2 сделайте проверенный приватный бэкап, затем `init-db` или обычный
+запуск: миграция добавляет outbox, сохраняет записи/отзывы и закрывает старые
+незавершённые меню, которые не имели fingerprint. Это не миграция aiogram 2.
+Перенос через отмену + запись, ограничения списка (12/20), защита от
+массового бронирования одним клиентом и обезличенный эксплуатационный
+мониторинг остаются отдельными задачами перед масштабированием.
 
 ### Миграция и данные
 
@@ -299,7 +316,17 @@ trusted from callback fields. `/book`, `/appointments`, `/cancel ID`, `/staff`,
 above for role restrictions and config details. Staff management, portfolio and
 base working hours are changed by the operator in config and restart; day-off
 is dynamic. Rescheduling is cancel + rebook (not atomic), not an implicit change
-of a booked slot. Notifications are best-effort, no raw personal content.
+of a booked slot. Staff notifications are best-effort, no raw personal content. Staff/admin
+cancellations atomically enqueue a minimal mandatory client notice; the
+polling process drains the durable SQLite outbox with fenced leases and retry
+backoff. Delivery is at-least-once: a crash after a successful Telegram send
+but before the DB ACK may duplicate a notice with the same appointment number.
+Blocked/unreachable clients cannot be notified until access returns.
+Configuration changes invalidate old booking menus and require /book again.
+Back up schema v1 before running init-db or polling; v1→v2 migration preserves
+appointments/reviews and invalidates unverifiable in-progress menus. Atomic
+rescheduling, pagination, per-client booking-abuse quotas and privacy-safe
+operational monitoring remain separate improvements.
 
 Use a new private SQLite path rather than the old `Database/tattoes.db`;
 [legacy migration](docs/migration.md) requires offline backup/audit and explicit
