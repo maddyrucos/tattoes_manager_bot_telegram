@@ -1,0 +1,17 @@
+.local/
+.env
+.env.*
+!.env.example
+config.toml
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+*.db-*
+*.sqlite*
+*.xlsx
+*.log
+.pytest_cache/
+.ruff_cache/
+build/
+dist/

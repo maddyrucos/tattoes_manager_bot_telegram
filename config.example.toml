@@ -1,0 +1,52 @@
+# Generic demo only. Copy to private .local/config.toml; paths are relative to config.
+[venue]
+name = "Example Studio"
+description = "Appointments for independent professionals."
+address = "Replace with your venue address."
+timezone = "Europe/Berlin"
+locale = "ru"
+week_start = 0
+slot_minutes = 30
+booking_horizon_days = 60
+min_notice_minutes = 30
+cancel_notice_minutes = 120
+flow_ttl_minutes = 15
+notify_staff = true
+# Numeric Telegram IDs known to the venue operator. Empty disables admin commands.
+admin_ids = []
+
+[database]
+path = "appointments.sqlite3"
+
+[bot]
+token_file = "secrets/bot-token"
+
+[services.session]
+name = "Session"
+description = "The default two-hour service."
+duration_minutes = 120
+
+[employees.example]
+name = "Example Specialist"
+description = "A generic profile; replace with your actual employee information."
+services = ["session"]
+daily_limit = 2
+# telegram_user_id = 123456789 # explicitly configured real staff identity
+# photo_file_id = "..." # approved Telegram photo file ID for THIS bot, optional
+portfolio = []
+# portfolio = [{label="Portfolio",url="https://example.com/portfolio"}]
+
+[employees.example.weekly_hours]
+# Legacy mapping: exactly two START times, 09:00 and 14:00, for a 120-minute session.
+mon = ["09:00-11:00", "14:00-16:00"]
+tue = ["09:00-11:00", "14:00-16:00"]
+wed = ["09:00-11:00", "14:00-16:00"]
+thu = ["09:00-11:00", "14:00-16:00"]
+fri = ["09:00-11:00", "14:00-16:00"]
+sat = ["09:00-11:00", "14:00-16:00"]
+sun = []
+
+# Date-specific override: empty hours = closed; otherwise replaces recurring schedule.
+# [[employees.example.exceptions]]
+# date = "2027-12-24"
+# hours = ["10:00-12:00"]

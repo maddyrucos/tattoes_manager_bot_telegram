@@ -1,0 +1,26 @@
+[project]
+name = "appointment-manager-telegram"
+version = "0.1.0"
+description = "Configurable Telegram appointment manager for independent venues"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["aiogram>=3.34,<4", "aiogram-calendar-buttons==0.1.0", "pydantic>=2,<3", "tzdata>=2024.1"]
+
+[project.scripts]
+appointment-manager = "appointment_manager.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.11", "build>=1.2"]
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "appointment_manager"
+source-include = ["tests/*.py", "scripts/*.py", ".env.example", "docs/*.md", "openspec/**", "config.example.toml", "AGENTS.md", "uv.lock"]
+
+[tool.ruff]
+line-length = 110
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
